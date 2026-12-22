@@ -1,0 +1,22 @@
+{
+  "name": "trimshift",
+  "version": "1.0.0",
+  "description": "Overnight AI-bloat, dead-code, and config surgeon",
+  "type": "module",
+  "main": "src/workflow.mjs",
+  "scripts": {
+    "test": "node --test test/**/*.test.mjs",
+    "coverage": "c8 --reporter=lcov --reporter=text node --test test/**/*.test.mjs",
+    "seed": "node scripts/seed-target.mjs",
+    "shift": "node scripts/shift.mjs",
+    "plug-test": "node scripts/plug-test.mjs"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "^1.9.0",
+    "@future-agi/omega-memory": "^1.9.0",
+    "@future-agi/omega-sdk": "^1.9.0"
+  },
+  "devDependencies": {
+    "c8": "^10.0.0"
+  }
+}
