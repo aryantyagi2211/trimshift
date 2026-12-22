@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRunner, resumeFromDisk } from '../src/workflow.mjs';
-import { getLineCount } from '../src/tools.mjs';
+import { createRunner } from '../src/workflow.mjs';
 
 export function generateMorningReport(targetRoot = 'target-repo', reportsDir = 'reports') {
   if (!fs.existsSync(reportsDir)) {
@@ -29,34 +28,281 @@ export function generateMorningReport(targetRoot = 'target-repo', reportsDir = '
   console.log("Morning report generated successfully in reports/morning-report.md and MORNING.md");
 }
 
+const HEARTBEAT_INTERVAL_MS = 60_000;
+const ERROR_RETRY_DELAY_MS = 5_000;
+
+function writeJson(filePath, data) {
+  const tempFile = `${filePath}.tmp`;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tempFile, filePath);
+}
+
+export function persistCycleState(root, { pending, results, checkpoint, logEntry }) {
+  const stateDir = path.join(root, 'state');
+  writeJson(path.join(stateDir, 'checkpoint.json'), checkpoint);
+  writeJson(path.join(stateDir, 'pending.json'), pending);
+  writeJson(path.join(stateDir, 'results.json'), results);
+
+  const timestamp = new Date(logEntry.timestamp).toISOString();
+  const runDate = timestamp.split('T')[0];
+  const runsDir = path.join(root, 'runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.appendFileSync(
+    path.join(runsDir, `night-${runDate}.jsonl`),
+    `${JSON.stringify({ ...logEntry, timestamp })}\n`,
+    'utf8'
+  );
+}
+
+function readJson(filePath, fallback) {
+  if (!fs.existsSync(filePath)) {
+    return fallback;
+  }
+  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+}
+
+function formatDuration(milliseconds) {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${hours}h ${minutes}m ${seconds}s`;
+}
+
+function statusLine(cycle, startedAt, endTime, action) {
+  const now = Date.now();
+  const elapsed = now - startedAt;
+  const remaining = endTime - now;
+  console.log(
+    `[${new Date(now).toISOString()}] cycle=${cycle} elapsed=${formatDuration(elapsed)} remaining=${formatDuration(remaining)} action=${action}`
+  );
+}
+
+function waitForDelay(milliseconds, isShuttingDown, getShutdownWaiter) {
+  if (milliseconds <= 0 || isShuttingDown()) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(finish, milliseconds);
+    getShutdownWaiter(() => finish());
+
+    function finish() {
+      clearTimeout(timer);
+      getShutdownWaiter(null);
+      resolve();
+    }
+  });
+}
+
+function makeScanItem(cycle) {
+  return {
+    id: `scan-${cycle}-${Date.now()}`,
+    action: 'Scan target-repo/ for bloat, dead code, or documentation drift',
+    status: 'pending',
+    attempts: 0
+  };
+}
+
 async function main() {
-  const hours = parseFloat(process.env.NIGHT_SHIFT_HOURS || '6.15');
+  const hours = Number(process.env.NIGHT_SHIFT_HOURS || 6.15);
   console.log(`Starting TrimShift Night Shift Supervisor (duration: ${hours} hours)...`);
 
-  const stateDir = 'state';
-  if (!fs.existsSync(stateDir)) {
-    fs.mkdirSync(stateDir, { recursive: true });
+  const endTime = Date.now() + (Number(process.env.NIGHT_SHIFT_HOURS || 6.15) * 60 * 60 * 1000);
+  if (!Number.isFinite(endTime)) {
+    throw new Error('NIGHT_SHIFT_HOURS must be a finite number');
   }
 
+  const stateDir = 'state';
   const pendingFile = path.join(stateDir, 'pending.json');
   const checkpointFile = path.join(stateDir, 'checkpoint.json');
+  const resultsFile = path.join(stateDir, 'results.json');
+  const pending = readJson(pendingFile, {
+    target: 'target-repo',
+    startedAt: new Date().toISOString(),
+    items: []
+  });
+  pending.items = Array.isArray(pending.items) ? pending.items : [];
+  const results = readJson(resultsFile, { completedIds: [] });
+  results.completedIds = Array.isArray(results.completedIds) ? results.completedIds : [];
+  results.cycles = Array.isArray(results.cycles) ? results.cycles : [];
+  results.failedCycles = Array.isArray(results.failedCycles) ? results.failedCycles : [];
 
-  if (fs.existsSync(pendingFile) && fs.existsSync(checkpointFile)) {
-    console.log("Found existing pending state and checkpoint. Resuming from disk...");
-    try {
-      resumeFromDisk();
-    } catch (e) {
-      console.error("Resume failed, starting fresh workflow:", e.message);
+  let cycle = Number(pending.cycleCount) || 0;
+  if (pending.items.length === 0 && cycle === 0) {
+    pending.items.push(makeScanItem(cycle + 1));
+  }
+  let shutdownRequested = false;
+  let activeController;
+  let shutdownWaiter = null;
+  const requestShutdown = (signal) => {
+    if (!shutdownRequested) {
+      shutdownRequested = true;
+      console.log(`Received ${signal}; stopping the current workflow and generating the morning report.`);
+      activeController?.abort(new Error(`Night shift interrupted by ${signal}`));
+      shutdownWaiter?.();
     }
-  } else {
-    fs.writeFileSync(pendingFile, JSON.stringify({ target: 'target-repo', startedAt: new Date().toISOString() }, null, 2));
-    console.log("Initialized new pending state.");
+  };
+  const onSigint = () => requestShutdown('SIGINT');
+  const onSigterm = () => requestShutdown('SIGTERM');
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
+
+  const startedAt = Date.now();
+  const heartbeatIntervalMs = Math.min(
+    HEARTBEAT_INTERVAL_MS,
+    Math.max(1_000, (endTime - startedAt) / 10)
+  );
+
+  try {
+    while (Date.now() < endTime && !shutdownRequested) {
+      if (pending.items.length === 0) {
+        const waitMs = Math.min(heartbeatIntervalMs, endTime - Date.now());
+        statusLine(cycle, startedAt, endTime, `heartbeat; rescanning target-repo/ in ${formatDuration(waitMs)}`);
+        await waitForDelay(waitMs, () => shutdownRequested, (waiter) => {
+          shutdownWaiter = waiter;
+        });
+        if (Date.now() >= endTime || shutdownRequested) {
+          break;
+        }
+        pending.items.push(makeScanItem(cycle + 1));
+        writeJson(pendingFile, pending);
+        continue;
+      }
+
+      const item = pending.items[0];
+      cycle += 1;
+      pending.cycleCount = cycle;
+      item.status = 'in_progress';
+      item.attempts = (Number(item.attempts) || 0) + 1;
+      item.startedAt = new Date().toISOString();
+      writeJson(pendingFile, pending);
+      statusLine(cycle, startedAt, endTime, `running Omega workflow for ${item.id}`);
+
+      let runResult;
+      let cycleError;
+      const cycleStartedAt = Date.now();
+      const controller = new AbortController();
+      activeController = controller;
+      const deadlineTimer = setTimeout(
+        () => controller.abort(new Error('Night shift reached its end time')),
+        Math.max(0, endTime - Date.now())
+      );
+
+      try {
+        const { workflow, runner } = createRunner();
+        runResult = await runner.run(workflow, {
+          input: {
+            target: 'target-repo',
+            pendingItem: item
+          },
+          signal: controller.signal
+        });
+        if (runResult.status !== 'succeeded') {
+          const failedStep = runResult.steps.find((step) => step.status === 'failed');
+          const detail = runResult.statusReason || failedStep?.error;
+          throw new Error(
+            `Omega workflow ended with status "${runResult.status}"${detail ? `: ${detail}` : ''}`
+          );
+        }
+      } catch (error) {
+        cycleError = error;
+      } finally {
+        clearTimeout(deadlineTimer);
+        activeController = undefined;
+      }
+
+      const persistedResults = readJson(resultsFile, { completedIds: [] });
+      if (Array.isArray(persistedResults.completedIds)) {
+        for (const id of persistedResults.completedIds) {
+          if (!results.completedIds.includes(id)) {
+            results.completedIds.push(id);
+          }
+        }
+      }
+
+      const completedAt = new Date().toISOString();
+      const status = cycleError ? 'failed' : 'succeeded';
+      if (cycleError) {
+        item.status = 'pending';
+        item.lastError = cycleError.message || String(cycleError);
+        item.lastAttemptAt = completedAt;
+      } else {
+        pending.items.shift();
+        if (!results.completedIds.includes(item.id)) {
+          results.completedIds.push(item.id);
+        }
+      }
+
+      const cycleRecord = {
+        id: item.id,
+        status,
+        startedAt: item.startedAt,
+        completedAt,
+        durationMs: Date.now() - cycleStartedAt,
+        ...(cycleError ? { error: item.lastError } : { workflowRunId: runResult.id })
+      };
+      if (cycleError) {
+        results.failedCycles.push(cycleRecord);
+      }
+      results.cycles.push(cycleRecord);
+
+      const previousCheckpoint = readJson(checkpointFile, {});
+      const checkpoint = {
+        ...previousCheckpoint,
+        cycle,
+        itemId: item.id,
+        status,
+        updatedAt: completedAt,
+        ...(runResult ? { workflowRunId: runResult.id, superstep: runResult.supersteps } : {}),
+        ...(cycleError ? { error: item.lastError } : {})
+      };
+      const elapsedMs = Date.now() - startedAt;
+      const remainingMs = Math.max(0, endTime - Date.now());
+      const action = cycleError
+        ? `workflow error; retrying ${item.id}`
+        : `completed ${item.id}; surgeon -> verify_and_guard -> docs`;
+
+      persistCycleState('.', {
+        pending,
+        results,
+        checkpoint,
+        logEntry: {
+          timestamp: completedAt,
+          cycle,
+          itemId: item.id,
+          status,
+          elapsedMs,
+          remainingMs,
+          action,
+          ...(cycleError ? { error: item.lastError } : { workflowRunId: runResult.id })
+        }
+      });
+      statusLine(cycle, startedAt, endTime, action);
+
+      if (cycleError) {
+        console.error(`Cycle ${cycle} failed: ${item.lastError}`);
+        await waitForDelay(
+          Math.min(ERROR_RETRY_DELAY_MS, Math.max(0, endTime - Date.now())),
+          () => shutdownRequested,
+          (waiter) => {
+            shutdownWaiter = waiter;
+          }
+        );
+      }
+    }
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
   }
 
-  // Run mock surgery cycle
   generateMorningReport();
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
-  main();
+  main().catch((error) => {
+    console.error('Night shift stopped unexpectedly:', error);
+    process.exitCode = 1;
+  });
 }

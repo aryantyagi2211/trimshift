@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 
@@ -36,8 +37,11 @@ export function restoreTargetRepo(targetRoot = 'target-repo', backupDir = 'targe
   }
 }
 
-export async function verifyAndGuard(targetRoot = 'target-repo') {
-  const backupDir = 'target-repo.bak';
+export async function verifyAndGuard(
+  targetRoot = 'target-repo',
+  backupDir = path.join(os.tmpdir(), `trimshift-${path.basename(targetRoot)}-${process.pid}-${Date.now()}.bak`),
+  stateRoot = '.'
+) {
   backupTargetRepo(targetRoot, backupDir);
   const beforeLines = getLineCount(targetRoot);
 
@@ -70,12 +74,15 @@ export async function verifyAndGuard(targetRoot = 'target-repo') {
   if (!success) {
     // Rollback
     restoreTargetRepo(targetRoot, backupDir);
+    if (fs.existsSync(backupDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
     logAction({
       action: 'verify_and_guard',
       status: 'rolled_back',
       error: errorMsg,
       locDelta
-    });
+    }, stateRoot);
     return { success: false, rolledBack: true, locDelta, error: errorMsg };
   } else {
     // Keep change, clean up backup
@@ -86,14 +93,14 @@ export async function verifyAndGuard(targetRoot = 'target-repo') {
       action: 'verify_and_guard',
       status: 'passed',
       locDelta
-    });
-    recordResultItem();
+    }, stateRoot);
+    recordResultItem(stateRoot);
     return { success: true, rolledBack: false, locDelta };
   }
 }
 
-export function logAction(data) {
-  const runsDir = 'runs';
+export function logAction(data, root = '.') {
+  const runsDir = path.join(root, 'runs');
   if (!fs.existsSync(runsDir)) {
     fs.mkdirSync(runsDir, { recursive: true });
   }
@@ -106,8 +113,8 @@ export function logAction(data) {
   fs.appendFileSync(logFile, JSON.stringify(record) + '\n');
 }
 
-export function recordResultItem() {
-  const stateDir = 'state';
+export function recordResultItem(root = '.') {
+  const stateDir = path.join(root, 'state');
   if (!fs.existsSync(stateDir)) {
     fs.mkdirSync(stateDir, { recursive: true });
   }

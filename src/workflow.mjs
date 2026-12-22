@@ -1,37 +1,95 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { 
   AgentWorkflowRunner, 
   OmegaRuntime, 
-  defineWorkflow
+  agentStep,
+  createProviderFromModel,
+  defineWorkflow,
+  inputStep,
+  outputStep,
+  ProviderRegistry,
+  tool,
+  ToolRegistry,
+  toolStep
 } from '@future-agi/omega-core';
 import { verifyAndGuard } from './tools.mjs';
 
+function omegaConfigPath(fileName) {
+  const omegaHome = process.env.OMEGA_HOME || path.join(os.homedir(), '.omega');
+  return path.join(omegaHome, fileName);
+}
+
+function readOmegaConfig(fileName) {
+  const configPath = omegaConfigPath(fileName);
+  if (!fs.existsSync(configPath)) {
+    return {};
+  }
+  return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+}
+
+export function resolveOmegaModel(model) {
+  const config = readOmegaConfig('config.json');
+  const configuredModel = model || process.env.OMEGA_MODEL || config.model || 'gemini-flash-lite-latest';
+  if (configuredModel.includes(':')) {
+    return configuredModel;
+  }
+  return `${config.backend || 'google'}:${configuredModel}`;
+}
+
+function createConfiguredProvider(model) {
+  const vendor = model.split(':', 1)[0];
+  if (vendor === 'google') {
+    let apiKey = process.env.GOOGLE_API_KEY;
+    if (!apiKey) {
+      const connection = readOmegaConfig('connect.json');
+      const credential = connection.credentials?.google;
+      apiKey = credential?.authMode === 'apiKey' ? credential.secret : undefined;
+    }
+    if (typeof apiKey !== 'string' || !apiKey) {
+      return undefined;
+    }
+    return createProviderFromModel(model, { apiKey });
+  }
+  return createProviderFromModel(model);
+}
+
 export function surgeonSpec(model) {
   return {
+    id: 'surgeon',
     name: "surgeon",
-    model: model || "gemini-2-5-flash",
-    prompt: "You are an AI-bloat and dead-code surgeon. Your task is to inspect target-repo/src/ and remove 1 dead export/file OR simplify 1 bloated function while keeping behavior identical. Make direct file edits in target-repo/."
+    model: resolveOmegaModel(model),
+    instructions: "You are an AI-bloat and dead-code surgeon. Your task is to inspect target-repo/src/ and remove 1 dead export/file OR simplify 1 bloated function while keeping behavior identical. Make direct file edits in target-repo/."
   };
 }
 
 export function docsSpec(model) {
   return {
+    id: 'docs',
     name: "docs",
-    model: model || "gemini-2-5-flash",
-    prompt: "You are a technical documentation surgeon. Update target-repo/.env.example and humanize target-repo/README.md based on real changes made in the repo."
+    model: resolveOmegaModel(model),
+    instructions: "You are a technical documentation surgeon. Update target-repo/.env.example and humanize target-repo/README.md based on real changes made in the repo."
   };
 }
 
-export function createTrimShiftWorkflow(model) {
+export function createVerifyAndGuardTool(targetRoot = 'target-repo') {
+  return tool({
+    name: 'verify_and_guard',
+    description: 'Run the target repository tests and restore its backup if verification fails.',
+    execute: async () => await verifyAndGuard(targetRoot)
+  });
+}
+
+export function createTrimShiftWorkflow(model, verifyTool = createVerifyAndGuardTool()) {
   const result = defineWorkflow({
     name: "trimshift-workflow",
     steps: [
-      { id: "input", kind: "input" },
-      { id: "surgeon", kind: "agent", agent: surgeonSpec(model) },
-      { id: "verify", kind: "tool", execute: async (ctx) => await verifyAndGuard('target-repo') },
-      { id: "docs", kind: "agent", agent: docsSpec(model) },
-      { id: "final", kind: "output" }
+      inputStep("input"),
+      agentStep("surgeon", surgeonSpec(model), { inline: true }),
+      toolStep("verify", verifyTool),
+      agentStep("docs", docsSpec(model), { inline: true }),
+      outputStep("final")
     ]
   });
   return result.workflow;
@@ -54,8 +112,15 @@ export function checkpointSaver(root = '.') {
 }
 
 export function createRunner(root = '.', model) {
-  const workflow = createTrimShiftWorkflow(model);
-  const runtime = new OmegaRuntime();
+  const resolvedModel = resolveOmegaModel(model);
+  const verifyTool = createVerifyAndGuardTool();
+  const workflow = createTrimShiftWorkflow(resolvedModel, verifyTool);
+  const provider = createConfiguredProvider(resolvedModel);
+  const tools = new ToolRegistry().register(verifyTool);
+  const runtime = new OmegaRuntime({
+    tools,
+    ...(provider ? { providers: new ProviderRegistry().register(provider) } : {})
+  });
   const runner = new AgentWorkflowRunner({
     runtime,
     onEvent: checkpointSaver(root)
