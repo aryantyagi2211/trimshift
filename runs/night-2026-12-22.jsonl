@@ -1,0 +1,15 @@
+{"timestamp":"2026-12-22T17:16:27.363Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:20:42.140Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:21:26.747Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:22:20.143Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:22:21.497Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:22:21.540Z","test":true}
+{"timestamp":"2026-12-22T17:23:46.996Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:23:48.458Z","action":"verify_and_guard","status":"rolled_back","error":"Command failed: node -e \"import('./src/config.js').then(m => { process.env.DATABASE_URL='postgres://'; process.env.API_KEY='secret'; process.env.TIMEOUT='1000'; process.env.LOG_LEVEL='info'; m.loadConfig(); })\"\nfile:///D:/trimshift/target-repo-fail/src/config.js:3\r\n  throw new Error(\"forced failure\");\r\n        ^\r\n\r\nError: forced failure\r\n    at Module.loadConfig (file:///D:/trimshift/target-repo-fail/src/config.js:3:9)\r\n    at [eval]:1:169\r\n\r\nNode.js v24.21.0\r\n","locDelta":0}
+{"timestamp":"2026-12-22T17:23:48.496Z","test":true}
+{"timestamp":"2026-12-22T17:25:54.526Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:25:55.712Z","action":"verify_and_guard","status":"rolled_back","error":"Command failed: node -e \"import('./src/config.js').then(m => { process.env.DATABASE_URL='postgres://'; process.env.API_KEY='secret'; process.env.TIMEOUT='1000'; process.env.LOG_LEVEL='info'; m.loadConfig(); })\"\nfile:///D:/trimshift/target-repo-fail/src/config.js:3\r\n  throw new Error(\"forced failure\");\r\n        ^\r\n\r\nError: forced failure\r\n    at Module.loadConfig (file:///D:/trimshift/target-repo-fail/src/config.js:3:9)\r\n    at [eval]:1:169\r\n\r\nNode.js v24.21.0\r\n","locDelta":0}
+{"timestamp":"2026-12-22T17:25:55.743Z","test":true}
+{"timestamp":"2026-12-22T17:28:33.451Z","action":"verify_and_guard","status":"passed","locDelta":0}
+{"timestamp":"2026-12-22T17:28:34.478Z","action":"verify_and_guard","status":"rolled_back","error":"Command failed: node -e \"import('./src/config.js').then(m => { process.env.DATABASE_URL='postgres://'; process.env.API_KEY='secret'; process.env.TIMEOUT='1000'; process.env.LOG_LEVEL='info'; m.loadConfig(); })\"\nfile:///D:/trimshift/target-repo-fail/src/config.js:3\r\n  throw new Error(\"forced failure\");\r\n        ^\r\n\r\nError: forced failure\r\n    at Module.loadConfig \u001b[90m(file:///D:/trimshift/target-repo-fail/\u001b[39msrc/config.js:3:9\u001b[90m)\u001b[39m\r\n    at [eval]:1:169\r\n\r\nNode.js v24.21.0\r\n","locDelta":0}
+{"timestamp":"2026-12-22T17:28:34.504Z","test":true}
