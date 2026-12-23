@@ -5,7 +5,6 @@ import {
   AgentWorkflowRunner, 
   OmegaRuntime, 
   agentStep,
-  createProviderFromModel,
   defineWorkflow,
   inputStep,
   outputStep,
@@ -14,6 +13,7 @@ import {
   ToolRegistry,
   toolStep
 } from '@future-agi/omega-core';
+import { createRoleModelRouter, MODEL_ROLE_NAMES } from './router.mjs';
 import { verifyAndGuard } from './tools.mjs';
 
 function omegaConfigPath(fileName) {
@@ -38,23 +38,6 @@ export function resolveOmegaModel(model) {
   return `${config.backend || 'google'}:${configuredModel}`;
 }
 
-function createConfiguredProvider(model) {
-  const vendor = model.split(':', 1)[0];
-  if (vendor === 'google') {
-    let apiKey = process.env.GOOGLE_API_KEY;
-    if (!apiKey) {
-      const connection = readOmegaConfig('connect.json');
-      const credential = connection.credentials?.google;
-      apiKey = credential?.authMode === 'apiKey' ? credential.secret : undefined;
-    }
-    if (typeof apiKey !== 'string' || !apiKey) {
-      return undefined;
-    }
-    return createProviderFromModel(model, { apiKey });
-  }
-  return createProviderFromModel(model);
-}
-
 export function surgeonSpec(model) {
   return {
     id: 'surgeon',
@@ -73,22 +56,29 @@ export function docsSpec(model) {
   };
 }
 
-export function createVerifyAndGuardTool(targetRoot = 'target-repo') {
+export function createVerifyAndGuardTool(targetRoot = 'target-repo', roleRouter) {
   return tool({
     name: 'verify_and_guard',
     description: 'Run the target repository tests and restore its backup if verification fails.',
-    execute: async () => await verifyAndGuard(targetRoot)
+    execute: async () => {
+      const result = await verifyAndGuard(targetRoot);
+      roleRouter?.recordDeterministicOutcome(result);
+      return result;
+    }
   });
 }
 
-export function createTrimShiftWorkflow(model, verifyTool = createVerifyAndGuardTool()) {
+export function createTrimShiftWorkflow(model, verifyTool, roleRouter) {
+  const resolvedVerifyTool = verifyTool || createVerifyAndGuardTool('target-repo', roleRouter);
+  const surgeonModel = roleRouter?.modelIdFor('surgeon') || resolveOmegaModel(model);
+  const docsModel = roleRouter?.modelIdFor('docs') || resolveOmegaModel(model);
   const result = defineWorkflow({
     name: "trimshift-workflow",
     steps: [
       inputStep("input"),
-      agentStep("surgeon", surgeonSpec(model), { inline: true }),
-      toolStep("verify", verifyTool),
-      agentStep("docs", docsSpec(model), { inline: true }),
+      agentStep("surgeon", surgeonSpec(surgeonModel), { inline: true }),
+      toolStep("verify", resolvedVerifyTool),
+      agentStep("docs", docsSpec(docsModel), { inline: true }),
       outputStep("final")
     ]
   });
@@ -111,15 +101,27 @@ export function checkpointSaver(root = '.') {
   };
 }
 
-export function createRunner(root = '.', model) {
-  const resolvedModel = resolveOmegaModel(model);
-  const verifyTool = createVerifyAndGuardTool();
-  const workflow = createTrimShiftWorkflow(resolvedModel, verifyTool);
-  const provider = createConfiguredProvider(resolvedModel);
+export function createRunner(root = '.', model, roleRouter) {
+  const resolvedModel = model ? resolveOmegaModel(model) : undefined;
+  const router = roleRouter || createRoleModelRouter({
+    ...(resolvedModel ? {
+      modelOverrides: {
+        surgeon: resolvedModel,
+        docs: resolvedModel,
+        verify_and_guard: resolvedModel
+      }
+    } : {})
+  });
+  const verifyTool = createVerifyAndGuardTool('target-repo', router);
+  const workflow = createTrimShiftWorkflow(undefined, verifyTool, router);
   const tools = new ToolRegistry().register(verifyTool);
+  const providers = new ProviderRegistry();
+  for (const role of MODEL_ROLE_NAMES) {
+    providers.register(router.providerFor(role));
+  }
   const runtime = new OmegaRuntime({
     tools,
-    ...(provider ? { providers: new ProviderRegistry().register(provider) } : {})
+    providers
   });
   const runner = new AgentWorkflowRunner({
     runtime,
@@ -128,7 +130,7 @@ export function createRunner(root = '.', model) {
   return { workflow, runtime, runner };
 }
 
-export function resumeFromDisk(root = '.', model) {
+export function resumeFromDisk(root = '.', model, roleRouter) {
   const stateDir = path.join(root, 'state');
   const checkpointFile = path.join(stateDir, 'checkpoint.json');
   const pendingFile = path.join(stateDir, 'pending.json');
@@ -140,7 +142,7 @@ export function resumeFromDisk(root = '.', model) {
   const checkpointData = JSON.parse(fs.readFileSync(checkpointFile, 'utf8'));
   const pendingData = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
 
-  const { workflow, runtime, runner } = createRunner(root, model);
+  const { workflow, runtime, runner } = createRunner(root, model, roleRouter);
 
   console.log(`omega.resume: superstep=${checkpointData.superstep || 0}, completedNodes=${JSON.stringify(checkpointData.completedNodes || [])}, nextNodes=${JSON.stringify(checkpointData.nextNodes || [])}`);
 

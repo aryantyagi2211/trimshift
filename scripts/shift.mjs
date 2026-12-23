@@ -1,12 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRoleModelRouter } from '../src/router.mjs';
 import { createRunner } from '../src/workflow.mjs';
 
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const ERROR_RETRY_DELAY_MS = 5_000;
 const QUOTA_RETRY_BASE_MS = 30_000;
 const MAX_RETRY_DELAY_MS = 5 * 60_000;
+const MAX_SCAN_ATTEMPTS = 3;
 const QUOTA_ERROR_PATTERN = /\b429\b|RESOURCE_EXHAUSTED/i;
+
+export function hasExhaustedScanAttempts(item, maxAttempts = MAX_SCAN_ATTEMPTS) {
+  return Number(item.attempts) >= maxAttempts;
+}
 
 function readJsonArtifact(filePath, fallback) {
   if (!fs.existsSync(filePath)) {
@@ -223,6 +229,50 @@ export function collectMorningReportMetrics({
   const verificationFailures = verificationEvents.filter(
     (row) => row.status !== 'passed' || Boolean(row.error)
   ).length;
+  const modelCalls = rows.filter((row) => row.action === 'model_call');
+  const modelUsageByKey = new Map();
+  for (const call of modelCalls) {
+    if (typeof call.model !== 'string') {
+      continue;
+    }
+    const role = typeof call.role === 'string' ? call.role : 'unknown';
+    const key = `${role}:${call.model}`;
+    const usage = modelUsageByKey.get(key) || {
+      role,
+      model: call.model,
+      calls: 0,
+      succeeded: 0,
+      failed: 0,
+      fallbackCalls: 0
+    };
+    usage.calls += 1;
+    usage.succeeded += call.status === 'succeeded' ? 1 : 0;
+    usage.failed += call.status === 'failed' ? 1 : 0;
+    usage.fallbackCalls += call.fallback === true ? 1 : 0;
+    modelUsageByKey.set(key, usage);
+  }
+  const deterministicCalls = modelCalls.filter(
+    (call) => call.role === 'verify_and_guard' && call.model === 'deterministic'
+  ).length;
+  const legacyDeterministicCalls = Math.max(0, verificationEvents.length - deterministicCalls);
+  if (legacyDeterministicCalls > 0) {
+    modelUsageByKey.set('verify_and_guard:deterministic', {
+      role: 'verify_and_guard',
+      model: 'deterministic',
+      calls: legacyDeterministicCalls,
+      succeeded: verificationEvents.filter((row) => row.status === 'passed').length,
+      failed: verificationEvents.filter((row) => row.status !== 'passed' || Boolean(row.error)).length,
+      fallbackCalls: 0
+    });
+  }
+  const modelUsage = [...modelUsageByKey.values()].sort(
+    (left, right) => left.role.localeCompare(right.role) || left.model.localeCompare(right.model)
+  );
+  const fallbackEvents = rows.filter((row) => row.action === 'model_fallback');
+  const cooldownEvents = rows.filter((row) => row.action === 'model_cooldown');
+  const ollamaFallbacksSucceeded = modelCalls.filter(
+    (call) => call.status === 'succeeded' && call.fallback === true && call.model?.startsWith('ollama:')
+  ).length;
   const pendingItems = Array.isArray(pending?.items) ? pending.items : [];
   const snapshots = compareSnapshots(
     path.join(root, backupRoot),
@@ -242,6 +292,11 @@ export function collectMorningReportMetrics({
     completedScanIds: completedScanIds.size,
     rollbacks,
     verificationFailures,
+    modelUsage,
+    modelCallCount: modelCalls.length,
+    fallbackCount: fallbackEvents.length,
+    cooldownCount: cooldownEvents.length,
+    ollamaFallbacksSucceeded,
     checkpoint: checkpoint
       ? { cycle: checkpoint.cycle ?? null, status: checkpoint.status ?? null, updatedAt: checkpoint.updatedAt ?? null }
       : null,
@@ -268,6 +323,12 @@ Run logs: ${metrics.runLogFiles.length ? metrics.runLogFiles.map((file) => `\`${
 - **Verification failures:** ${metrics.verificationFailures}
 - **Last checkpoint:** ${metrics.checkpoint ? `cycle ${metrics.checkpoint.cycle}, ${metrics.checkpoint.status}, updated ${metrics.checkpoint.updatedAt}` : 'not recorded'}
 - **Pending scans:** ${metrics.pendingScans}
+
+## Model Usage & Fallbacks
+- **Model calls recorded:** ${metrics.modelUsage.length ? metrics.modelUsage.map((usage) => `\`${usage.role}/${usage.model}\`: ${usage.calls} (${usage.succeeded} succeeded, ${usage.failed} failed)`).join('; ') : 'None in the available run logs'}
+- **Fallback events:** ${metrics.fallbackCount}
+- **429 / quota cooldowns triggered:** ${metrics.cooldownCount}
+- **Successful Ollama fallbacks:** ${metrics.ollamaFallbacksSucceeded}
 
 ## Before vs. After Scorecard
 - **Target repository:** \`${targetRoot}\`
@@ -313,6 +374,17 @@ export function persistCycleState(root, { pending, results, checkpoint, logEntry
   fs.appendFileSync(
     path.join(runsDir, `night-${runDate}.jsonl`),
     `${JSON.stringify({ ...logEntry, timestamp })}\n`,
+    'utf8'
+  );
+}
+
+function appendRunEvent(event, root = '.') {
+  const timestamp = new Date(event.timestamp || Date.now()).toISOString();
+  const runsDir = path.join(root, 'runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.appendFileSync(
+    path.join(runsDir, `night-${timestamp.split('T')[0]}.jsonl`),
+    `${JSON.stringify({ ...event, timestamp })}\n`,
     'utf8'
   );
 }
@@ -412,6 +484,9 @@ async function main() {
   process.once('SIGTERM', onSigterm);
 
   const startedAt = Date.now();
+  const roleRouter = createRoleModelRouter({
+    onEvent: (event) => appendRunEvent(event)
+  });
   const heartbeatIntervalMs = Math.min(
     HEARTBEAT_INTERVAL_MS,
     Math.max(1_000, (endTime - startedAt) / 10)
@@ -453,7 +528,7 @@ async function main() {
       );
 
       try {
-        const { workflow, runner } = createRunner();
+        const { workflow, runner } = createRunner('.', undefined, roleRouter);
         runResult = await runner.run(workflow, {
           input: {
             target: 'target-repo',
@@ -489,10 +564,16 @@ async function main() {
       const retryDelayMs = cycleError
         ? getRetryDelayMs(cycleError, item.attempts)
         : undefined;
+      const attemptsExhausted = Boolean(cycleError && hasExhaustedScanAttempts(item));
       if (cycleError) {
-        item.status = 'pending';
         item.lastError = cycleError.message || String(cycleError);
         item.lastAttemptAt = completedAt;
+        if (attemptsExhausted) {
+          item.status = 'failed';
+          pending.items.shift();
+        } else {
+          item.status = 'pending';
+        }
       } else {
         pending.items.shift();
         if (!results.completedIds.includes(item.id)) {
@@ -526,7 +607,9 @@ async function main() {
       const elapsedMs = Date.now() - startedAt;
       const remainingMs = Math.max(0, endTime - Date.now());
       const action = cycleError
-        ? `workflow error; retrying ${item.id} after ${formatDuration(retryDelayMs)}`
+        ? attemptsExhausted
+          ? `workflow failed; exhausted ${item.id} after ${item.attempts} attempts`
+          : `workflow error; retrying ${item.id} after ${formatDuration(retryDelayMs)}`
         : `completed ${item.id}; surgeon -> verify_and_guard -> docs`;
 
       persistCycleState('.', {
